@@ -95,6 +95,27 @@ impl PublicKey {
         })
     }
 
+    /// Parses a canonical public key that is not of small order.
+    ///
+    /// Use this at trust boundaries. `from_bytes` retains its legacy acceptance set.
+    pub fn from_bytes_strict(bytes: [u8; 32]) -> Option<Self> {
+        let key = Self::from_bytes(bytes)?;
+        if key.neg_point.is_small_order() || (-key.neg_point).compress() != key.compressed {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Whether this key is unsuitable for signature authentication.
+    pub fn is_weak(&self) -> bool {
+        self.neg_point.is_small_order() || (-self.neg_point).compress() != self.compressed
+    }
+
+    /// Whether the decoded point has small order, regardless of its encoding.
+    pub fn is_small_order(&self) -> bool {
+        self.neg_point.is_small_order()
+    }
+
     #[inline(always)]
     #[cfg(feature = "tl-proto")]
     pub fn from_tl(tl: crate::tl::PublicKey<'_>) -> Option<Self> {
@@ -145,6 +166,12 @@ impl PublicKey {
         r.compress() == target_r
     }
 
+    /// Verifies a TL message after rejecting weak public keys.
+    #[cfg(feature = "tl-proto")]
+    pub fn verify_tl_strict<T: tl_proto::TlWrite>(&self, message: T, signature: &[u8; 64]) -> bool {
+        !self.is_weak() && self.verify_tl(message, signature)
+    }
+
     /// Verifies message signature as it is
     pub fn verify_raw(&self, message: &[u8], signature: &[u8; 64]) -> bool {
         let target_r = CompressedEdwardsY(signature[..32].try_into().unwrap());
@@ -162,6 +189,11 @@ impl PublicKey {
         let r = EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &self.neg_point, &s);
 
         r.compress() == target_r
+    }
+
+    /// Verifies raw bytes after rejecting weak public keys.
+    pub fn verify_raw_strict(&self, message: &[u8], signature: &[u8; 64]) -> bool {
+        !self.is_weak() && self.verify_raw(message, signature)
     }
 
     #[inline(always)]
@@ -415,6 +447,64 @@ fn check_scalar(bytes: [u8; 32]) -> Option<Scalar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_order_check_allows_noncanonical_large_order_points() {
+        // y = p + n, for small n, has a non-canonical field encoding.
+        let key = (2..=18)
+            .find_map(|n| {
+                let mut bytes = [0xff; 32];
+                bytes[0] = 0xed + n;
+                bytes[31] = 0x7f;
+                PublicKey::from_bytes(bytes).filter(|key| !key.is_small_order())
+            })
+            .expect("a non-canonical large-order point exists");
+        assert!(key.is_weak());
+        assert!(PublicKey::from_bytes_strict(key.to_bytes()).is_none());
+    }
+
+    #[test]
+    fn strict_verification_rejects_weak_keys_without_changing_legacy() {
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        let mut signature = [0; 64];
+        signature[0] = 1;
+        let key = PublicKey::from_bytes(identity).unwrap();
+        assert!(key.verify_raw(b"arbitrary-message", &signature));
+        assert!(!key.verify_raw_strict(b"arbitrary-message", &signature));
+        assert!(key.verify_tl(b"arbitrary-message".as_slice(), &signature));
+        assert!(!key.verify_tl_strict(b"arbitrary-message".as_slice(), &signature));
+        assert!(PublicKey::from_bytes_strict(identity).is_none());
+
+        let zero = PublicKey::from_bytes([0; 32]).unwrap();
+        assert!(zero.verify_raw(&[0; 32], &signature));
+        assert!(!zero.verify_raw_strict(&[0; 32], &signature));
+        assert!(PublicKey::from_bytes_strict([0; 32]).is_none());
+
+        signature[0] = 0xec;
+        signature[1..31].fill(0xff);
+        signature[31] = 0x7f;
+        assert!(zero.verify_raw(b"arbitrary-message", &signature));
+        assert!(!zero.verify_raw_strict(b"arbitrary-message", &signature));
+
+        // Dalek accepts this non-canonical encoding of the identity.
+        let mut noncanonical = [0xff; 32];
+        noncanonical[0] = 0xee;
+        noncanonical[31] = 0x7f;
+        assert!(PublicKey::from_bytes(noncanonical).is_some());
+        assert!(PublicKey::from_bytes_strict(noncanonical).is_none());
+
+        let regular = PublicKey::from(&SecretKey::from_bytes([0x42; 32]));
+        assert!(PublicKey::from_bytes_strict(regular.to_bytes()).is_some());
+        let weak_r = hex::decode(concat!(
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "aec69c32778b59b6b191b2bd1788f37cba66870870c5f2283b0999e5c63f9b09"
+        ))
+        .unwrap();
+        let weak_r: [u8; 64] = weak_r.try_into().unwrap();
+        assert!(regular.verify_raw(b"arbitrary-message", &weak_r));
+        assert!(regular.verify_raw_strict(b"arbitrary-message", &weak_r));
+    }
 
     #[test]
     fn correct_signature() {
